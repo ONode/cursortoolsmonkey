@@ -1,21 +1,22 @@
 // ==UserScript==
 // @name         Cursor My Manager
-// @namespace    http://tampermonkey.net/
-// @version      2026-06-23.1
+// @namespace    https://cursor.com
+// @version      2026-06-23.4
 // @description  try to take over the world!
 // @author       You
-// @match        https://cursor.com/dashboard/settings
+// @match        https://cursor.com/dashboard/settings/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=cursor.com
-// @grant        GM.cookie.list
-// @grant        GM_cookie.list
 // @run-at       document-idle
 // ==/UserScript==
 
 (function() {
     'use strict';
 
-    const COOKIE_NAME = 'WorkosCursorSessionToken';
     const INJECTION_SELECTOR = '#student-verification .dashboard-subSection-list, #student-verification .dashboard-section-list';
+    const COOKIE_FIELDS = [
+        { id: 'auth-token', label: 'Auth Token', cookieName: 'WorkosCursorSessionToken' },
+        { id: 'workos-id', label: 'workos_id', cookieName: 'workos_id' },
+    ];
 
     function waitForElement(selector, timeout = 15000) {
         return new Promise((resolve, reject) => {
@@ -62,7 +63,51 @@
         }
     }
 
-    async function getWorkosSessionToken() {
+    function toMilliseconds(timestamp) {
+        if (!timestamp) return null;
+        return timestamp > 1e12 ? timestamp : timestamp * 1000;
+    }
+
+    function formatTimestamp(timestamp) {
+        const ms = toMilliseconds(timestamp);
+        if (!ms) return '—';
+        return new Date(ms).toLocaleString();
+    }
+
+    function formatHoursUntil(expirationTimestamp) {
+        const ms = toMilliseconds(expirationTimestamp);
+        if (!ms) return '';
+
+        const remaining = ms - Date.now();
+        if (remaining <= 0) return '(expired)';
+
+        const hours = remaining / (1000 * 60 * 60);
+        if (hours < 1) {
+            const minutes = Math.max(1, Math.ceil(remaining / (1000 * 60)));
+            return `(in ${minutes} minutes)`;
+        }
+
+        const rounded = hours >= 100 ? Math.round(hours) : Math.round(hours * 10) / 10;
+        return `(in ${rounded} hours)`;
+    }
+
+    function parseSessionTokenClaims(value) {
+        const decoded = decodeCookieValue(value);
+        const separator = decoded.includes('::') ? '::' : decoded.includes('%3A%3A') ? '%3A%3A' : null;
+        const jwt = separator ? decoded.split(separator).slice(1).join(separator) : decoded;
+
+        try {
+            const payload = jwt.split('.')[1];
+            if (!payload) return null;
+
+            const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
+            return JSON.parse(atob(normalized));
+        } catch {
+            return null;
+        }
+    }
+
+    async function getCookie(cookieName) {
         const lookups = [
             { url: 'https://cursor.com' },
             { domain: 'cursor.com' },
@@ -70,13 +115,54 @@
         ];
 
         for (const details of lookups) {
-            const cookies = await listCookies({ ...details, name: COOKIE_NAME });
+            const cookies = await listCookies({ ...details, name: cookieName });
             if (cookies.length > 0) {
-                return decodeCookieValue(cookies[0].value);
+                const cookie = cookies[0];
+                return {
+                    ...cookie,
+                    value: decodeCookieValue(cookie.value),
+                };
             }
         }
 
-        return '';
+        return null;
+    }
+
+    function formatLastAccessed(cookie, jwtClaims) {
+        if (cookie?.lastAccessed) {
+            return `Last accessed: ${formatTimestamp(cookie.lastAccessed)}`;
+        }
+
+        if (jwtClaims?.iat) {
+            return `Last accessed: ${formatTimestamp(jwtClaims.iat)}`;
+        }
+
+        return 'Last accessed: —';
+    }
+
+    function formatExpiration(cookie, jwtClaims) {
+        if (cookie?.session) {
+            return 'Expiration: session cookie';
+        }
+
+        const expirationTimestamp = cookie?.expirationDate ?? jwtClaims?.exp;
+        if (!expirationTimestamp) {
+            return 'Expiration: —';
+        }
+
+        return `Expiration: ${formatTimestamp(expirationTimestamp)} ${formatHoursUntil(expirationTimestamp)}`;
+    }
+
+    function formatCookieTimings(cookie, field) {
+        if (!cookie) {
+            return 'Last accessed: — · Expiration: —';
+        }
+
+        const jwtClaims = field.cookieName === 'WorkosCursorSessionToken'
+            ? parseSessionTokenClaims(cookie.value)
+            : null;
+
+        return `${formatLastAccessed(cookie, jwtClaims)} · ${formatExpiration(cookie, jwtClaims)}`;
     }
 
     function findCellTemplate() {
@@ -109,8 +195,22 @@
         return firstNameInput?.className || '';
     }
 
-    function buildAuthTokenField(container) {
-        const existing = document.getElementById('auth-token');
+    function ensureDescription(cell) {
+        const content = cell.querySelector('.dashboard-cell-content');
+        if (!content) return null;
+
+        let description = content.querySelector('.dashboard-cell-description');
+        if (!description) {
+            description = document.createElement('div');
+            description.className = 'dashboard-cell-description';
+            content.appendChild(description);
+        }
+
+        return description;
+    }
+
+    function buildCookieField(container, { id, label }) {
+        const existing = document.getElementById(id);
         if (existing) return existing;
 
         const templateCell = findCellTemplate();
@@ -125,7 +225,7 @@
 
         const labelEl = cell.querySelector('.dashboard-cell-label');
         if (labelEl) {
-            labelEl.textContent = 'Auth Token';
+            labelEl.textContent = label;
         }
 
         const trailing = cell.querySelector('.dashboard-cell-trailing-items');
@@ -136,7 +236,7 @@
         trailing.replaceChildren();
 
         const input = document.createElement('input');
-        input.id = 'auth-token';
+        input.id = id;
         input.type = 'text';
         input.disabled = true;
         input.className = findInputClassName(templateCell);
@@ -146,13 +246,29 @@
         return input;
     }
 
-    async function injectAuthToken() {
-        const container = document.querySelector(INJECTION_SELECTOR);
-        if (!container) return null;
+    function updateCookieField(input, cookie, field) {
+        input.value = cookie?.value ?? '';
 
-        const input = buildAuthTokenField(container);
-        input.value = await getWorkosSessionToken();
-        return input;
+        const cell = input.closest('.dashboard-cell');
+        const description = ensureDescription(cell);
+        if (description) {
+            description.textContent = formatCookieTimings(cookie, field);
+        }
+    }
+
+    async function injectCookieFields() {
+        const container = document.querySelector(INJECTION_SELECTOR);
+        if (!container) return;
+
+        for (const field of COOKIE_FIELDS) {
+            const cookie = await getCookie(field.cookieName);
+            const input = buildCookieField(container, field);
+            updateCookieField(input, cookie, field);
+        }
+    }
+
+    function needsReInjection() {
+        return COOKIE_FIELDS.some((field) => !document.getElementById(field.id));
     }
 
     function watchForReRender() {
@@ -161,8 +277,8 @@
 
         root.dataset.authTokenObserver = '1';
         const observer = new MutationObserver(() => {
-            if (!document.getElementById('auth-token')) {
-                injectAuthToken().catch((error) => {
+            if (needsReInjection()) {
+                injectCookieFields().catch((error) => {
                     console.error('[Cursor My Manager]', error);
                 });
             }
@@ -174,7 +290,7 @@
     async function init() {
         try {
             await waitForElement(INJECTION_SELECTOR);
-            await injectAuthToken();
+            await injectCookieFields();
             watchForReRender();
         } catch (error) {
             console.error('[Cursor My Manager]', error);
