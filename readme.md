@@ -77,9 +77,11 @@ You should see an **Auth Token** row below **Student Status** inside the Student
 
 ```javascript
 // @match  https://cursor.com/dashboard/settings
+// @match  https://cursor.com/dashboard/settings?*   // required when URL has ?query=params
+// @match  https://cursor.com/dashboard/settings/*
 ```
 
-The script only runs on the dashboard settings page.
+The script only runs on the dashboard settings page. `@match` compares against **path + query string**, so a URL like `.../settings?from=2026-06-23` needs the `?*` pattern — plain `.../settings` alone will not match.
 
 ### DOM injection
 
@@ -113,8 +115,8 @@ The script requests:
 
 | Grant | Why |
 |---|---|
-| `GM.cookie.list` | Read HttpOnly `WorkosCursorSessionToken` |
-| `GM_cookie.list` | Fallback for older Tampermonkey versions |
+| `GM.cookie` | Read HttpOnly cookies via `GM.cookie.list()` (Tampermonkey 5+) |
+| `GM_cookie` | Fallback for older Tampermonkey via `GM_cookie.list()` |
 
 No external network requests are made. The token is only read and displayed locally in the page.
 
@@ -129,7 +131,7 @@ HttpOnly cookies are hidden from page JavaScript on purpose. This script deliber
 | No **Auth Token** row appears | Not logged in, or Student Verification section failed to load |
 | Row appears but input is empty | Cookie permission denied, or session expired — log in again |
 | Field disappears briefly then returns | Normal SPA re-render; the observer re-injects it |
-| `Cookie API unavailable` in console | `@grant GM.cookie.list` missing or blocked by the manager |
+| `Cookie API unavailable` in console | `@grant GM.cookie` / `GM_cookie` missing or blocked by the manager |
 
 Check the browser console for messages prefixed with `[Cursor My Manager]`.
 

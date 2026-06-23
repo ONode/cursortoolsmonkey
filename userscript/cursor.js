@@ -1,22 +1,36 @@
 // ==UserScript==
 // @name         Cursor My Manager
 // @namespace    https://cursor.com
-// @version      2026-06-23.4
+// @version      2026-06-23.9
 // @description  try to take over the world!
-// @author       You
-// @match        https://cursor.com/dashboard/settings/*
+// @author       ESKjjhesk
+// @match        https://cursor.com/dashboard
+// @match        https://cursor.com/dashboard?*
+// @match        https://cursor.com/dashboard/*
+// @match        https://www.cursor.com/dashboard
+// @match        https://www.cursor.com/dashboard?*
+// @match        https://www.cursor.com/dashboard/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=cursor.com
-// @run-at       document-idle
+// @grant        GM.cookie
+// @grant        GM_cookie
+// @grant        window.onurlchange
+// @run-at       document-start
 // ==/UserScript==
 
 (function() {
     'use strict';
 
+    const SETTINGS_PATH = '/dashboard/settings';
     const INJECTION_SELECTOR = '#student-verification .dashboard-subSection-list, #student-verification .dashboard-section-list';
     const COOKIE_FIELDS = [
         { id: 'auth-token', label: 'Auth Token', cookieName: 'WorkosCursorSessionToken' },
-        { id: 'workos-id', label: 'workos_id', cookieName: 'workos_id' },
+        { id: 'workos-id', label: 'Work OS ID', cookieName: 'workos_id' },
     ];
+
+    function isSettingsPage() {
+        return location.pathname === SETTINGS_PATH
+            || location.pathname.startsWith(`${SETTINGS_PATH}/`);
+    }
 
     function waitForElement(selector, timeout = 15000) {
         return new Promise((resolve, reject) => {
@@ -52,7 +66,7 @@
                 });
             });
         }
-        throw new Error('Cookie API unavailable. Enable GM.cookie.list grant.');
+        throw new Error('Cookie API unavailable. Enable @grant GM.cookie or GM_cookie.');
     }
 
     function decodeCookieValue(value) {
@@ -107,25 +121,74 @@
         }
     }
 
+    function readDocumentCookie(cookieName) {
+        const prefix = `${cookieName}=`;
+        const match = document.cookie.split('; ').find((row) => row.startsWith(prefix));
+        if (!match) return null;
+
+        return {
+            name: cookieName,
+            value: decodeCookieValue(match.slice(prefix.length)),
+            source: 'document.cookie',
+        };
+    }
+
+    function normalizeCookie(cookie, source) {
+        return {
+            ...cookie,
+            value: decodeCookieValue(cookie.value),
+            source,
+        };
+    }
+
+    async function listCookiesSafe(details) {
+        try {
+            return await listCookies(details);
+        } catch (error) {
+            console.debug('[Cursor My Manager] cookie lookup failed:', details, error);
+            return [];
+        }
+    }
+
     async function getCookie(cookieName) {
-        const lookups = [
-            { url: 'https://cursor.com' },
-            { domain: 'cursor.com' },
-            { domain: '.cursor.com' },
-        ];
+        const pageUrls = [...new Set([
+            location.href.split('#')[0],
+            `${location.origin}${location.pathname}`,
+            `${location.origin}/`,
+            'https://cursor.com/',
+            'https://www.cursor.com/',
+        ])];
+
+        const lookups = [];
+
+        for (const url of pageUrls) {
+            lookups.push({ url, name: cookieName });
+            lookups.push({ url, name: cookieName, partitionKey: {} });
+        }
+
+        lookups.push(
+            { domain: 'cursor.com', name: cookieName },
+            { domain: '.cursor.com', name: cookieName },
+        );
 
         for (const details of lookups) {
-            const cookies = await listCookies({ ...details, name: cookieName });
+            const cookies = await listCookiesSafe(details);
             if (cookies.length > 0) {
-                const cookie = cookies[0];
-                return {
-                    ...cookie,
-                    value: decodeCookieValue(cookie.value),
-                };
+                return normalizeCookie(cookies[0], 'GM.cookie');
             }
         }
 
-        return null;
+        for (const url of pageUrls) {
+            for (const details of [{ url }, { url, partitionKey: {} }]) {
+                const cookies = await listCookiesSafe(details);
+                const match = cookies.find((cookie) => cookie.name === cookieName);
+                if (match) {
+                    return normalizeCookie(match, 'GM.cookie');
+                }
+            }
+        }
+
+        return readDocumentCookie(cookieName);
     }
 
     function formatLastAccessed(cookie, jwtClaims) {
@@ -155,14 +218,22 @@
 
     function formatCookieTimings(cookie, field) {
         if (!cookie) {
-            return 'Last accessed: — · Expiration: —';
+            const hint = field.cookieName === 'WorkosCursorSessionToken'
+                ? 'Cookie not found. In Tampermonkey: Settings → Advanced → Security → Allow scripts to access cookies → All.'
+                : 'Cookie not found.';
+            return hint;
         }
 
         const jwtClaims = field.cookieName === 'WorkosCursorSessionToken'
             ? parseSessionTokenClaims(cookie.value)
             : null;
 
-        return `${formatLastAccessed(cookie, jwtClaims)} · ${formatExpiration(cookie, jwtClaims)}`;
+        const timings = `${formatLastAccessed(cookie, jwtClaims)} · ${formatExpiration(cookie, jwtClaims)}`;
+        if (cookie.source === 'document.cookie') {
+            return `${timings} · read via document.cookie`;
+        }
+
+        return timings;
     }
 
     function findCellTemplate() {
@@ -261,11 +332,20 @@
         if (!container) return;
 
         for (const field of COOKIE_FIELDS) {
-            const cookie = await getCookie(field.cookieName);
             const input = buildCookieField(container, field);
-            updateCookieField(input, cookie, field);
+
+            try {
+                const cookie = await getCookie(field.cookieName);
+                updateCookieField(input, cookie, field);
+            } catch (error) {
+                console.error(`[Cursor My Manager] Failed to read ${field.cookieName}:`, error);
+                updateCookieField(input, null, field);
+            }
         }
     }
+
+    let reRenderObserver = null;
+    let initPromise = null;
 
     function needsReInjection() {
         return COOKIE_FIELDS.some((field) => !document.getElementById(field.id));
@@ -273,29 +353,77 @@
 
     function watchForReRender() {
         const root = document.getElementById('student-verification');
-        if (!root || root.dataset.authTokenObserver) return;
+        if (!root) return;
 
-        root.dataset.authTokenObserver = '1';
-        const observer = new MutationObserver(() => {
-            if (needsReInjection()) {
+        if (reRenderObserver) {
+            reRenderObserver.disconnect();
+        }
+
+        reRenderObserver = new MutationObserver(() => {
+            if (isSettingsPage() && needsReInjection()) {
                 injectCookieFields().catch((error) => {
                     console.error('[Cursor My Manager]', error);
                 });
             }
         });
 
-        observer.observe(root, { childList: true, subtree: true });
+        reRenderObserver.observe(root, { childList: true, subtree: true });
     }
 
     async function init() {
-        try {
-            await waitForElement(INJECTION_SELECTOR);
-            await injectCookieFields();
-            watchForReRender();
-        } catch (error) {
-            console.error('[Cursor My Manager]', error);
+        if (!isSettingsPage()) return;
+
+        if (initPromise) return initPromise;
+
+        initPromise = (async () => {
+            try {
+                await waitForElement(INJECTION_SELECTOR);
+                await injectCookieFields();
+                watchForReRender();
+            } catch (error) {
+                console.error('[Cursor My Manager]', error);
+            } finally {
+                initPromise = null;
+            }
+        })();
+
+        return initPromise;
+    }
+
+    function onRouteChange() {
+        if (isSettingsPage()) {
+            init();
         }
     }
 
+    function hookHistoryMethod(method) {
+        const original = history[method].bind(history);
+        history[method] = (...args) => {
+            const result = original(...args);
+            onRouteChange();
+            return result;
+        };
+    }
+
+    function watchSpaNavigation() {
+        if (typeof window.onurlchange !== 'undefined') {
+            window.onurlchange = onRouteChange;
+        }
+
+        window.addEventListener('popstate', onRouteChange);
+
+        hookHistoryMethod('pushState');
+        hookHistoryMethod('replaceState');
+
+        let lastHref = location.href;
+        new MutationObserver(() => {
+            if (location.href !== lastHref) {
+                lastHref = location.href;
+                onRouteChange();
+            }
+        }).observe(document, { subtree: true, childList: true });
+    }
+
+    watchSpaNavigation();
     init();
 })();
